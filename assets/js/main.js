@@ -341,26 +341,57 @@ if (looping) {
     shelf.append(c);
   });
 }
-// Site recordings: still frame first, plays on hover or focus (a tap on touch screens), rewinds on leave.
+// Site recordings: still frame first, plays on hover or focus, rewinds on leave.
 // If a recording hasn't been uploaded yet, the drawn placeholder stays.
+// They are downloaded, two at a time, as the shelf comes near, so a hover starts at once instead of waiting for the network.
+const recordings = new Map(); /* file -> { ready: local copy once downloaded } */
 $$('#shelf .browser').forEach((b) => {
   const v = $('video', b), badge = $('.play-badge', b);
   if (!v) return;
   const touch = matchMedia('(hover: none)').matches;
-  $('.pb-txt', badge).textContent = touch || reduce ? 'Tap to play' : 'Hover to play';
+  const url = $('source', v).src, label = $('.pb-txt', badge);
+  const idle = touch || reduce ? 'Tap to play' : 'Hover to play';
+  label.textContent = idle;
   const HOVER_SPEED = 2; /* playback speed of the hover recordings; 1 is normal */
-  const play = () => { if (b.closest('.is-flipped')) return; b.classList.add('is-hot'); v.preload = 'auto'; v.defaultPlaybackRate = HOVER_SPEED; v.playbackRate = HOVER_SPEED; v.play().then(() => { if (b.closest('.is-flipped')) { v.pause(); v.currentTime = 0; } else b.classList.add('is-playing'); }).catch(() => {}); };
-  const stop = () => { v.pause(); v.currentTime = 0; b.classList.remove('is-playing', 'is-hot'); };
-  fetch(v.currentSrc || $('source', v).src, { method: 'HEAD' }).then((r) => {
-    if (!r.ok) throw new Error('missing');
-    v.hidden = false; badge.hidden = false;
-    
-    if (!touch && !reduce) {
-      b.addEventListener('pointerenter', play); b.addEventListener('pointerleave', stop);
-      b.addEventListener('focus', play); b.addEventListener('blur', stop);
-    }
-  }).catch(() => {});
+  const show = () => { v.hidden = false; badge.hidden = false; };
+  let over = false, tries = 0;
+  const play = () => {
+    if (b.closest('.is-flipped')) return;
+    over = true;
+    b.classList.add('is-hot');
+    const file = recordings.get(url)?.ready || url;
+    if (v.src !== file) v.src = file; /* set here, not left to <source>, which never reports a failed load */
+    label.textContent = 'Loading…';
+    v.preload = 'auto'; v.defaultPlaybackRate = HOVER_SPEED; v.playbackRate = HOVER_SPEED;
+    v.play().then(() => {
+      if (!over || b.closest('.is-flipped')) { v.pause(); v.currentTime = 0; } else { show(); b.classList.add('is-playing'); }
+    }).catch((err) => {
+      /* The browser can fail to start a video now and then: load it afresh, up to three times. */
+      if (over && (v.error || err.name === 'NotSupportedError') && tries < 3) { tries += 1; setTimeout(() => { if (over) { v.load(); play(); } }, 300); }
+    });
+  };
+  const stop = () => { over = false; tries = 0; v.pause(); v.currentTime = 0; b.classList.remove('is-playing', 'is-hot'); label.textContent = idle; };
+  if (!touch && !reduce) {
+    b.addEventListener('pointerenter', play); b.addEventListener('pointerleave', stop);
+    b.addEventListener('focus', play); b.addEventListener('blur', stop);
+    if (!recordings.has(url)) recordings.set(url, {});
+  }
+  fetch(url, { method: 'HEAD' }).then((r) => { if (r.ok) show(); }).catch(() => {});
 });
+if (recordings.size && !navigator.connection?.saveData) {
+  new IntersectionObserver(([en], io) => {
+    if (!en.isIntersecting) return;
+    io.disconnect();
+    const queue = [...recordings];
+    const next = async () => {
+      for (let job; (job = queue.shift());) {
+        const [url, rec] = job;
+        try { const r = await fetch(url); if (r.ok) rec.ready = URL.createObjectURL(await r.blob()); } catch { /* it streams on hover instead */ }
+      }
+    };
+    next(); next();
+  }, { rootMargin: '1200px 0px' }).observe(shelf);
+}
 const shelfBtns = $$('[data-shelf]');
 let pausedUntil = 0; // auto-scroll waits until this time (ms), e.g. after a swipe or an arrow tap
 const loopW = () => ($('.is-clone', shelf).offsetLeft - $('.shelf-item', shelf).offsetLeft);
